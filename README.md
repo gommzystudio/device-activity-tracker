@@ -160,6 +160,8 @@ Disabling read receipts helps with regular messages but does not protect against
 
 ⚠️ For research and educational purposes only. Never track people without explicit consent - this may violate privacy laws. Authentication data (`auth_info_baileys/`) is stored locally and must never be committed to version control.
 
+> **Security note:** The backend has no authentication and, by default, accepts WebSocket/HTTP connections from any origin (`CORS_ORIGIN=*`). Anyone who can reach its port can drive your linked WhatsApp/Signal account and add tracking targets. Run it only on a trusted local network, bind it to `localhost`, and set `CORS_ORIGIN` to your frontend's origin for anything beyond a local demo.
+
 ## Citation
 
 Based on research by Gegenhuber et al., University of Vienna & SBA Research:

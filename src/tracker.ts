@@ -1,5 +1,5 @@
 import '@whiskeysockets/baileys';
-import { WASocket, proto, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { WASocket, proto } from '@whiskeysockets/baileys';
 import { pino } from 'pino';
 
 // Suppress Baileys debug output (Closing session spam)
@@ -106,6 +106,11 @@ export class WhatsAppTracker {
     private probeMethod: ProbeMethod = 'delete'; // Default to delete method
     public onUpdate?: (data: any) => void;
 
+    // Bound socket-event handlers, kept so they can be removed in stopTracking()
+    private onMessagesUpdate?: (updates: any) => void;
+    private onReceipt?: (node: any) => void;
+    private onPresenceUpdate?: (update: any) => void;
+
     constructor(sock: WASocket, targetJid: string, debugMode: boolean = false) {
         this.sock = sock;
         this.targetJid = targetJid;
@@ -132,39 +137,8 @@ export class WhatsAppTracker {
         trackerLogger.info(`\n✅ Tracking started for ${this.targetJid}`);
         trackerLogger.info(`Probe method: ${this.probeMethod === 'delete' ? 'Silent Delete (covert)' : 'Reaction'}\n`);
 
-        // Listen for message updates (receipts)
-        this.sock.ev.on('messages.update', (updates) => {
-            for (const update of updates) {
-                // Check if update is from any of the tracked JIDs (multi-device support)
-                if (update.key.remoteJid && this.trackedJids.has(update.key.remoteJid) && update.key.fromMe) {
-                    this.analyzeUpdate(update);
-                }
-            }
-        });
-
-        // Listen for raw receipts to catch 'inactive' type which are ignored by Baileys
-        this.sock.ws.on('CB:receipt', (node: any) => {
-            this.handleRawReceipt(node);
-        });
-
-        // Listen for presence updates
-        this.sock.ev.on('presence.update', (update) => {
-            trackerLogger.debug('[PRESENCE] Raw update received:', JSON.stringify(update, null, 2));
-
-            if (update.presences) {
-                for (const [jid, presenceData] of Object.entries(update.presences)) {
-                    if (presenceData && presenceData.lastKnownPresence) {
-                        // Track multi-device JIDs (including LID)
-                        this.trackedJids.add(jid);
-                        trackerLogger.debug(`[MULTI-DEVICE] Added JID to tracking: ${jid}`);
-
-                        this.lastPresence = presenceData.lastKnownPresence;
-                        trackerLogger.debug(`[PRESENCE] Stored presence from ${jid}: ${this.lastPresence}`);
-                        break;
-                    }
-                }
-            }
-        });
+        // Attach socket-event listeners (removable in stopTracking)
+        this.registerSocketListeners();
 
         // Subscribe to presence updates
         try {
@@ -190,6 +164,83 @@ export class WhatsAppTracker {
         this.probeLoop();
     }
 
+    /**
+     * Attach the socket-event listeners this tracker relies on, keeping bound
+     * references so they can be removed again in unregisterSocketListeners().
+     */
+    private registerSocketListeners() {
+        this.onMessagesUpdate = (updates: any) => {
+            for (const update of updates) {
+                // Check if update is from any of the tracked JIDs (multi-device support)
+                if (update.key.remoteJid && this.trackedJids.has(update.key.remoteJid) && update.key.fromMe) {
+                    this.analyzeUpdate(update);
+                }
+            }
+        };
+
+        // Catch 'inactive' receipts which are ignored by Baileys' high-level events
+        this.onReceipt = (node: any) => {
+            this.handleRawReceipt(node);
+        };
+
+        this.onPresenceUpdate = (update: any) => {
+            trackerLogger.debug('[PRESENCE] Raw update received:', JSON.stringify(update, null, 2));
+
+            if (update.presences) {
+                for (const [jid, presenceData] of Object.entries(update.presences)) {
+                    if (presenceData && (presenceData as any).lastKnownPresence) {
+                        // Track multi-device JIDs (including LID)
+                        this.trackedJids.add(jid);
+                        trackerLogger.debug(`[MULTI-DEVICE] Added JID to tracking: ${jid}`);
+
+                        this.lastPresence = (presenceData as any).lastKnownPresence;
+                        trackerLogger.debug(`[PRESENCE] Stored presence from ${jid}: ${this.lastPresence}`);
+                        break;
+                    }
+                }
+            }
+        };
+
+        this.sock.ev.on('messages.update', this.onMessagesUpdate);
+        this.sock.ws.on('CB:receipt', this.onReceipt);
+        this.sock.ev.on('presence.update', this.onPresenceUpdate);
+    }
+
+    /**
+     * Remove any socket-event listeners previously attached by
+     * registerSocketListeners(). Safe to call multiple times.
+     */
+    private unregisterSocketListeners() {
+        if (this.onMessagesUpdate) {
+            this.sock.ev.off('messages.update', this.onMessagesUpdate);
+            this.onMessagesUpdate = undefined;
+        }
+        if (this.onReceipt) {
+            this.sock.ws.off('CB:receipt', this.onReceipt);
+            this.onReceipt = undefined;
+        }
+        if (this.onPresenceUpdate) {
+            this.sock.ev.off('presence.update', this.onPresenceUpdate);
+            this.onPresenceUpdate = undefined;
+        }
+    }
+
+    /**
+     * Rebind this tracker to a fresh socket (e.g. after a reconnect replaces
+     * the underlying WhatsApp socket). Without this, a tracker keeps probing a
+     * dead socket and silently stops reporting after any reconnect.
+     */
+    public setSocket(sock: WASocket) {
+        this.unregisterSocketListeners();
+        this.sock = sock;
+        if (this.isTracking) {
+            this.registerSocketListeners();
+            this.sock.presenceSubscribe(this.targetJid).catch(() => {
+                trackerLogger.debug('[PRESENCE] Error re-subscribing after socket swap');
+            });
+        }
+    }
+
     private async probeLoop() {
         while (this.isTracking) {
             try {
@@ -211,55 +262,68 @@ export class WhatsAppTracker {
     }
 
     /**
+     * Generate a random message ID that is very unlikely to reference a real message.
+     */
+    private generateRandomMsgId(): string {
+        const prefixes = ['3EB0', 'BAE5', 'F1D2', 'A9C4', '7E8B', 'C3F9', '2D6A'];
+        const randomPrefix = prefixes[Math.floor(Math.random() * prefixes.length)];
+        const randomSuffix = Math.random().toString(36).substring(2, 10).toUpperCase();
+        return randomPrefix + randomSuffix;
+    }
+
+    /**
+     * Record the result of a sent probe: store its start time and arm a timeout
+     * that marks the device OFFLINE if no CLIENT ACK arrives within 10 seconds.
+     */
+    private trackProbeResult(result: any, startTime: number, label: string) {
+        if (!result?.key?.id) {
+            trackerLogger.debug(`[${label} ERROR] Failed to get message ID from send result`);
+            return;
+        }
+
+        const msgId: string = result.key.id;
+        const remoteJid: string | undefined = result.key.remoteJid ?? undefined;
+
+        trackerLogger.debug(`[${label}] Probe sent successfully, message ID: ${msgId}`);
+        this.probeStartTimes.set(msgId, startTime);
+
+        // Set timeout: if no CLIENT ACK within 10 seconds, mark device as OFFLINE
+        const timeoutId = setTimeout(() => {
+            if (this.probeStartTimes.has(msgId)) {
+                const elapsedTime = Date.now() - startTime;
+                trackerLogger.debug(`[${label} TIMEOUT] No CLIENT ACK for ${msgId} after ${elapsedTime}ms - Device is OFFLINE`);
+                this.probeStartTimes.delete(msgId);
+                this.probeTimeouts.delete(msgId);
+
+                if (remoteJid) {
+                    this.markDeviceOffline(remoteJid, elapsedTime);
+                }
+            }
+        }, 10000); // 10 seconds timeout
+
+        this.probeTimeouts.set(msgId, timeoutId);
+    }
+
+    /**
      * Send a delete probe - completely silent/covert method
      * Sends a "delete" command for a non-existent message
      */
     private async sendDeleteProbe() {
         try {
-            // Generate a random message ID that likely doesn't exist
-            const prefixes = ['3EB0', 'BAE5', 'F1D2', 'A9C4', '7E8B', 'C3F9', '2D6A'];
-            const randomPrefix = prefixes[Math.floor(Math.random() * prefixes.length)];
-            const randomSuffix = Math.random().toString(36).substring(2, 10).toUpperCase();
-            const randomMsgId = randomPrefix + randomSuffix;
-            
+            const randomMsgId = this.generateRandomMsgId();
+
             const randomDeleteMessage = {
-                delete:{
+                delete: {
                     remoteJid: this.targetJid,
                     fromMe: true,
                     id: randomMsgId,
                 }
             };
 
-            trackerLogger.debug(
-                `[PROBE-DELETE] Sending silent delete probe for fake message ${randomMsgId}`
-            );
+            trackerLogger.debug(`[PROBE-DELETE] Sending silent delete probe for fake message ${randomMsgId}`);
             const startTime = Date.now();
-            
             const result = await this.sock.sendMessage(this.targetJid, randomDeleteMessage);
-
-            if (result?.key?.id) {
-                trackerLogger.debug(`[PROBE-DELETE] Delete probe sent successfully, message ID: ${result.key.id}`);
-                this.probeStartTimes.set(result.key.id, startTime);
-
-                // Set timeout: if no CLIENT ACK within 10 seconds, mark device as OFFLINE
-                const timeoutId = setTimeout(() => {
-                    if (this.probeStartTimes.has(result.key.id!)) {
-                        const elapsedTime = Date.now() - startTime;
-                        trackerLogger.debug(`[PROBE-DELETE TIMEOUT] No CLIENT ACK for ${result.key.id} after ${elapsedTime}ms - Device is OFFLINE`);
-                        this.probeStartTimes.delete(result.key.id!);
-                        this.probeTimeouts.delete(result.key.id!);
-
-                        // Mark device as OFFLINE due to no response
-                        if (result.key.remoteJid) {
-                            this.markDeviceOffline(result.key.remoteJid, elapsedTime);
-                        }
-                    }
-                }, 10000); // 10 seconds timeout
-
-                this.probeTimeouts.set(result.key.id, timeoutId);
-            } else {
-                trackerLogger.debug('[PROBE-DELETE ERROR] Failed to get message ID from send result');
-            }
+            this.trackProbeResult(result, startTime, 'PROBE-DELETE');
         } catch (err) {
             logger.error(err, '[PROBE-DELETE ERROR] Failed to send delete probe message');
         }
@@ -271,11 +335,7 @@ export class WhatsAppTracker {
      */
     private async sendReactionProbe() {
         try {
-            // Generate a random message ID that likely doesn't exist
-            const prefixes = ['3EB0', 'BAE5', 'F1D2', 'A9C4', '7E8B', 'C3F9', '2D6A'];
-            const randomPrefix = prefixes[Math.floor(Math.random() * prefixes.length)];
-            const randomSuffix = Math.random().toString(36).substring(2, 10).toUpperCase();
-            const randomMsgId = randomPrefix + randomSuffix;
+            const randomMsgId = this.generateRandomMsgId();
 
             // Randomize reaction emoji
             const reactions = ['👍', '❤️', '😂', '😮', '😢', '🙏', '👻', '🔥', '✨', ''];
@@ -293,32 +353,9 @@ export class WhatsAppTracker {
             };
 
             trackerLogger.debug(`[PROBE-REACTION] Sending probe with reaction "${randomReaction}" to non-existent message ${randomMsgId}`);
-            const result = await this.sock.sendMessage(this.targetJid, reactionMessage);
             const startTime = Date.now();
-
-            if (result?.key?.id) {
-                trackerLogger.debug(`[PROBE-REACTION] Probe sent successfully, message ID: ${result.key.id}`);
-                this.probeStartTimes.set(result.key.id, startTime);
-
-                // Set timeout: if no CLIENT ACK within 10 seconds, mark device as OFFLINE
-                const timeoutId = setTimeout(() => {
-                    if (this.probeStartTimes.has(result.key.id!)) {
-                        const elapsedTime = Date.now() - startTime;
-                        trackerLogger.debug(`[PROBE-REACTION TIMEOUT] No CLIENT ACK for ${result.key.id} after ${elapsedTime}ms - Device is OFFLINE`);
-                        this.probeStartTimes.delete(result.key.id!);
-                        this.probeTimeouts.delete(result.key.id!);
-
-                        // Mark device as OFFLINE due to no response
-                        if (result.key.remoteJid) {
-                            this.markDeviceOffline(result.key.remoteJid, elapsedTime);
-                        }
-                    }
-                }, 10000); // 10 seconds timeout
-
-                this.probeTimeouts.set(result.key.id, timeoutId);
-            } else {
-                trackerLogger.debug('[PROBE-REACTION ERROR] Failed to get message ID from send result');
-            }
+            const result = await this.sock.sendMessage(this.targetJid, reactionMessage);
+            this.trackProbeResult(result, startTime, 'PROBE-REACTION');
         } catch (err) {
             logger.error(err, '[PROBE-REACTION ERROR] Failed to send probe message');
         }
@@ -608,6 +645,10 @@ export class WhatsAppTracker {
      */
     public stopTracking() {
         this.isTracking = false;
+
+        // Detach socket-event listeners so a removed tracker stops processing
+        // receipts and no longer leaks handlers on the shared socket
+        this.unregisterSocketListeners();
 
         // Clear all pending timeouts
         for (const timeoutId of this.probeTimeouts.values()) {

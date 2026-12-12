@@ -5,17 +5,18 @@ services:
       dockerfile: Dockerfile
       args:
         - PORT=${BACKEND_PORT:-3001}
-    extra_hosts:
-      - "localhost:host-gateway"
     ports:
       - "${BACKEND_PORT:-3001}:${BACKEND_PORT:-3001}"
     environment:
       - PORT=${BACKEND_PORT:-3001}
-      - SIGNAL_API_URL=${SIGNAL_API_URL:-http://localhost:8080}
+      # Reach the signal-api service over the compose network, not the host
+      - SIGNAL_API_URL=${SIGNAL_API_URL:-http://signal-api:8080}
       - NODE_ENV=${NODE_ENV:-production}
     volumes:
-      # Persist WhatsApp auth state
-      - baileys_auth:/app/baileys_auth_info
+      # Persist WhatsApp auth state (path must match useMultiFileAuthState('auth_info_baileys'))
+      - baileys_auth:/app/auth_info_baileys
+    depends_on:
+      - signal-api
     networks:
       - app-network
     restart: unless-stopped
@@ -43,12 +44,17 @@ services:
       - "8080:8080"
     environment:
       - MODE=json-rpc
+    volumes:
+      # Persist the Signal device link across restarts
+      - signal_cli:/home/.local/share/signal-cli
     restart: unless-stopped
     networks:
       - app-network
 
 volumes:
   baileys_auth:
+    driver: local
+  signal_cli:
     driver: local
 
 networks:

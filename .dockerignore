@@ -9,6 +9,6 @@ dist
 build
 client/node_modules
 client/build
-baileys_auth_info
+auth_info_baileys
 *.log
 .DS_Store

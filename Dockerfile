@@ -25,6 +25,7 @@ ENV PORT=${PORT}
 EXPOSE ${PORT}
 
 # Create directory for WhatsApp auth state
-RUN mkdir -p /app/baileys_auth_info
+# NOTE: must match the path Baileys writes to (useMultiFileAuthState('auth_info_baileys'))
+RUN mkdir -p /app/auth_info_baileys
 
 CMD ["node", "dist/server.js"]

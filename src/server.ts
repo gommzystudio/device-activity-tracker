@@ -19,14 +19,21 @@ import { SignalTracker, getSignalAccounts, checkSignalNumber } from './signal-tr
 
 // Configuration
 const SIGNAL_API_URL = process.env.SIGNAL_API_URL || 'http://localhost:8080';
+// Comma-separated list of allowed origins, or "*" for any (dev default).
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const corsOrigin = CORS_ORIGIN === '*'
+    ? '*'
+    : CORS_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean);
+// Log level for the Baileys/pino logger (silent | error | warn | info | debug).
+const LOG_LEVEL = process.env.LOG_LEVEL || 'warn';
 
 const app = express();
-app.use(cors());
+app.use(cors({ origin: corsOrigin }));
 
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
     cors: {
-        origin: "*", // Allow all origins for dev
+        origin: corsOrigin,
         methods: ["GET", "POST"]
     }
 });
@@ -53,7 +60,7 @@ async function connectToWhatsApp() {
 
     sock = makeWASocket({
         auth: state,
-        logger: pino({ level: 'debug' }),
+        logger: pino({ level: LOG_LEVEL }),
         markOnlineOnConnect: true,
         printQRInTerminal: false,
     });
@@ -79,6 +86,16 @@ async function connectToWhatsApp() {
             isWhatsAppConnected = true;
             currentWhatsAppQr = null; // Clear QR on successful connection
             console.log('opened connection');
+
+            // Rebind existing WhatsApp trackers to the new socket. After a
+            // reconnect the global `sock` is replaced, so trackers created
+            // against the old socket would otherwise keep probing a dead one.
+            for (const entry of trackers.values()) {
+                if (entry.platform === 'whatsapp') {
+                    (entry.tracker as WhatsAppTracker).setSocket(sock);
+                }
+            }
+
             io.emit('connection-open');
         }
     });
@@ -252,12 +269,6 @@ io.on('connection', (socket) => {
 
     // Send current probe method to client
     socket.emit('probe-method', globalProbeMethod);
-
-    // Send tracked contacts with platform info
-    const trackedContacts = Array.from(trackers.entries()).map(([id, entry]) => ({
-        id,
-        platform: entry.platform
-    }));
 
     // Handle request to get tracked contacts (for page refresh)
     socket.on('get-tracked-contacts', () => {

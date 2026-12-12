@@ -35,10 +35,10 @@
     "postinstall": "cd client && npm install"
   },
   "dependencies": {
+    "@hapi/boom": "^10.0.1",
     "@whiskeysockets/baileys": "^7.0.0-rc.9",
     "cors": "^2.8.5",
     "express": "^5.0.1",
-    "pdf-parse": "^1.1.1",
     "pino": "^10.1.0",
     "qrcode-terminal": "^0.12.0",
     "socket.io": "^4.8.1",
@@ -47,6 +47,7 @@
   "devDependencies": {
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
+    "@types/node": "^20.11.0",
     "@types/qrcode-terminal": "^0.12.2",
     "@types/ws": "^8.18.1",
     "tailwindcss": "^3.4.18",
